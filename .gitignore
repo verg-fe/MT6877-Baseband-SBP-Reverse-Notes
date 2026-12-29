@@ -1,0 +1,19 @@
+# Never commit proprietary firmware images, debug dumps, or NVRAM backups
+*.img
+*.bin
+*.tar
+*.tar.gz
+*.xz
+*.lzma
+*.xml
+*.dat
+*.tsv
+*.out
+*.log
+*.ko
+unpacked/
+nv_backup*/
+partbak/
+pulled/
+__pycache__/
+.DS_Store
