@@ -1,22 +1,32 @@
-# MT6877 Baseband SBP Reverse Notes & Signal Fix
+# MT6877 Baseband Reverse Notes, SBP/IMS Hardening & Runtime TX Timing
 
-MediaTek Dimensity (MT6877 / Android 14 / `MOLY.NR15` nanoMIPS) 基带全白盒逆向分析、开机无信号根因排查，以及通过原生 `AT+ESBP` 持久化收敛 17 项主动定位/精测开关的工程手记与辅助脚本。
+MediaTek Dimensity (MT6877 / Android 14 / `MOLY.NR15` nanoMIPS) 基带全白盒逆向分析、无信号排障、全栈隐私收敛与物理前端 `EL1_TXDFE_CCList` 动态微轮换工程手记及可复现脱敏脚本。
 
-## 核心结论摘要
+## 核心成果总览（均已完成冷重启实证闭环）
 
-- **无 0day RCE / 未绕过验签**：LK 强制校 `sbc_en` + SHA-256 + RSA-2048 PSS；`AT+ENGFACTM` 工程后门由 `AtSLA_Rnd_Verify` 锁死 RSA-2048 挑战-应答；`SP80`/`SP81` NVRAM 文件经芯片硬件 SEJ + 软件 AES 双重加密。
-- **真正打通的路径**：从 `md1img` 提取 `md1rom` + `md1_dbginfo`（120,234 个官方未剥离调试符号）+ `mddb_meta_odb.xml`，确认指令集为 **32-bit 小端 nanoMIPS（MIPS I7200）** 后通过 Ghidra 12.2 批量反编译，定位到原生写回处理器 `rmmi_esbp_hdlr`；经专用 ATCI 通道 `/dev/radio/atci2` 发送 `AT+ESBP=5/6,"NAME",val,0`（`sim=0` 通用支），由基带自身完成校验计算、硬件加密与 `SP80`/`SP81` 持久化落盘。
-- **开机无信号双元凶排障**：排查发现基带硬件与 4G 附着均正常，真正导致无信号的是开机脚本/守护进程禁用 `com.android.phone/.FiveGCloudSyncJobService` 触发 `JobScheduler` 秒崩熔断，叠加 `chmod 0000` 毒化活跃 SQLite DB 引起安全组件崩溃循环。
+1. **仅 LTE 锁死 + 28 项 SBP 纠偏 + 7 项 IMS 匿名化**（[`scripts/service.d/99-lte-only-lock.sh`](scripts/service.d/99-lte-only-lock.sh)）：
+   - 修正旧 XML 映射 `+32` 位（data `+4B`）偏移 Bug，以 `md1rom.bin` `FEAT_TBL_VA = 0x91B83C70` / `DATA_TBL_VA = 0x91B83A70` 为准持久化 28/28 SBP 开关与 7 项 IMS/SIP 匿名参数，AP/Modem 双锁 `LTE|LTE_CA`（`AT+ERAT=3,0` + `AT+E5GOPT=0`）。
+2. **基带最小发射功率封顶**（[`scripts/service.d/99-lte-min-txpwr.sh`](scripts/service.d/99-lte-min-txpwr.sh)）：
+   - 两阶段双端口下发 `AT+ERFTX=1,255,255,255` 与 `AT+ERFTX=9,...`（`31.875 dB` 最大回退），防止切网或重注覆盖。
+3. **双卡 IMEI + 14 位 MEID + SHA-1 pESN 开机全自动重随**（[`scripts/service.d/99-imei-rand-sync.sh`](scripts/service.d/99-imei-rand-sync.sh)）：
+   - 绕过 AT 写锁（`custom_allow_at_write_imei@0x902179a4`）与签名磁盘 `CSSD_000`/`CK17_000` 校验：META `FT_Nvram_Write` + DHL `0x18` 运行时内存缓存直写，同步 `AT+CGSN` / `AT^MEID` / Android `iphonesubinfo` / `getMeidForSlot` 全栈一致。
+4. **物理前端微时序动态随机轮换**（[`scripts/tx_timing/lte_tx_timingd.c`](scripts/tx_timing/lte_tx_timingd.c) + [`scripts/service.d/98-lte-tx-timing.sh`](scripts/service.d/98-lte-tx-timing.sh)）：
+   - 实证 `.text` 受硬件 MPU 只读与 `sbc_en=1` RSA-2048 PSS 锁死、数据 RAM 带 `NX=1`；转向协调改写 `EL1_TXDFE_CCList[0]`（`0x256c0d98 +0x34/+0x38/+0x48` 及 Slot 1 PRACH）与 `0x256c3954[0..1]`（以未改 `Writebuffer 0x256c11e8` 作防漂移基准），实现 `300–500 ms`、`-68..+25` half-Ts（`+1.107 ~ -0.407 µs`）高速微双向轮换，通过极值 `-68` 飞行模式 PRACH 重连与冷重启 CCB 门控联动验收。
 
 ## 目录结构
 
-- [`docs/SIGNAL_FIX_AND_BASEBAND_HARDENING_NOTE.md`](docs/SIGNAL_FIX_AND_BASEBAND_HARDENING_NOTE.md) — 完整排障实录、基带逆向与攻防路径复盘、SBP 位号偏移纠偏及 17 项冷重启验收记录
-- [`scripts/unpack_md1rom_and_syms.py`](scripts/unpack_md1rom_and_syms.py) — 从 `md1img` 容器解包 `md1rom.bin`、解压 `md1_dbginfo.bin` 并解析 `[start, end, name]` 符号表
-- [`scripts/DecompileNanoMipsTargetsEnd2.java`](scripts/DecompileNanoMipsTargetsEnd2.java) — Ghidra 12.2 `analyzeHeadless` 无头批处理反编译脚本（`nanoMIPS:LE:32:default` + 符号挂载）
-- [`scripts/verify_rom_sbp_tables.py`](scripts/verify_rom_sbp_tables.py) — 核对 `md1rom.bin` 内置 SBP feature/data 字符串表与 `mddb_meta_odb.xml` 描述
-- [`scripts/verify_sbp_diff.py`](scripts/verify_sbp_diff.py) — 对 `AT+ESBP?` 回显的 156B feature + 128B data 做逐位 diff 校验
-- [`scripts/test_atci_ro.sh`](scripts/test_atci_ro.sh) — `SP80`/`SP81`/`SP82` 备份与 `/dev/radio/atci2` 只读查询测试
-- [`scripts/step2_single_esbp.sh`](scripts/step2_single_esbp.sh) — 单比特 `SBP_LBS_CP_BLACK_NILR` 金丝雀写入与双卡验证
-- [`scripts/step3_apply_sbp_hardening.sh`](scripts/step3_apply_sbp_hardening.sh) — 批量写入 12 项 feature + 4 项 data 收敛开关
+- **文档**：
+  - [`docs/SIGNAL_FIX_AND_BASEBAND_HARDENING_NOTE.md`](docs/SIGNAL_FIX_AND_BASEBAND_HARDENING_NOTE.md) — 开机无信号排障实录与初始 17 项 SBP 收敛记录
+  - [`docs/MT6877_FULLSTACK_HARDENING_NOTES.md`](docs/MT6877_FULLSTACK_HARDENING_NOTES.md) — 全 5 层基带加固、IMEI/MEID 运行时重随与 `EL1_TXDFE_CCList` 动态时序轮换手记
+- **固件解包与反编译工具（`scripts/`）**：
+  - [`unpack_md1rom_and_syms.py`](scripts/unpack_md1rom_and_syms.py)、[`DecompileNanoMipsTargetsEnd2.java`](scripts/DecompileNanoMipsTargetsEnd2.java)、[`verify_rom_sbp_tables.py`](scripts/verify_rom_sbp_tables.py)、[`verify_sbp_diff.py`](scripts/verify_sbp_diff.py)、[`test_atci_ro.sh`](scripts/test_atci_ro.sh)、[`step2_single_esbp.sh`](scripts/step2_single_esbp.sh)、[`step3_apply_sbp_hardening.sh`](scripts/step3_apply_sbp_hardening.sh)
+- **底层自研探针源码（`scripts/probes/`）**：
+  - [`ccb_ft_probe.c`](scripts/probes/ccb_ft_probe.c) — CCCI META/FT NVRAM 读写探针
+  - [`_cc6_dhl_probe.c`](scripts/probes/_cc6_dhl_probe.c) / [`cc6_dhl_v2.c`](scripts/probes/cc6_dhl_v2.c) — `/dev/ccci_raw_dhl` (`uid=0x39`) `0x15` 读 / `0x18` 写与 `CCList` 消融测试探针（v2 修复 `0x4c` 魔数偏移与环排空）
+  - [`_cc6_at_probe.c`](scripts/probes/_cc6_at_probe.c) — 无残留读端子的轻量 AT 串口探针
+- **物理前端微时序轮换守护（`scripts/tx_timing/`）**：
+  - [`lte_tx_timingd.c`](scripts/tx_timing/lte_tx_timingd.c)、[`tx_timing_config`](scripts/tx_timing/tx_timing_config)、[`tx_timing_ctl.sh`](scripts/tx_timing/tx_timing_ctl.sh)
+- **开机自启服务脚本（`scripts/service.d/`）**：
+  - [`99-lte-only-lock.sh`](scripts/service.d/99-lte-only-lock.sh)、[`99-lte-min-txpwr.sh`](scripts/service.d/99-lte-min-txpwr.sh)、[`99-imei-rand-sync.sh`](scripts/service.d/99-imei-rand-sync.sh)、[`98-lte-tx-timing.sh`](scripts/service.d/98-lte-tx-timing.sh)
 
-> **安全与合规说明**：本仓库仅包含脱敏后的技术分析文档与自研辅助脚本，不包含任何基带镜像、厂商配置文件、个人设备标识（IMEI/IMSI）或 NVRAM 备份数据。请仅在已授权的自有测试设备上操作，操作前务必自行完整备份 NVRAM 相关分区。
+> **安全与合规说明**：本仓库仅包含脱敏后的技术分析文档与自研辅助脚本，不包含任何基带镜像、厂商配置文件、个人设备标识（IMEI/MEID/IMSI）或 NVRAM 备份数据。请仅在已授权的自有测试设备上操作，操作前务必完整备份 NVRAM 相关分区并保留救砖安全开关（`/data/adb/.shield_safe_mode` / `/sdcard/RESCUE`）。
